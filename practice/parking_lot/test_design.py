@@ -1,4 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+import threading
 import pytest
 
 from practice.parking_lot.design import (
@@ -195,3 +197,149 @@ def test_add_floor_and_configuration_validation() -> None:
     )
     assert closed.fee_paise == 6_000
     assert lot.total_available_slots == 2
+
+
+def test_concurrent_parking_never_double_books_slot() -> None:
+    slots = [Slot(id=f"S{i}", vehicle_type=VehicleType.COMPACT_CAR) for i in range(5)]
+    lot = ParkingLot(
+        name="Mall",
+        floors=[Floor(floor_name="G", floor_level=0, slots=slots)],
+    )
+
+    num_threads = 10
+    barrier = threading.Barrier(num_threads)
+
+    def try_park(index: int) -> str | None:
+        barrier.wait()
+        try:
+            ticket = lot.park_vehicle(
+                vehicle_type=VehicleType.COMPACT_CAR,
+                registration_number=f"KA-01-AA-{index:04d}",
+            )
+            return ticket.slot_id
+        except ParkingFullError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=num_threads) as pool:
+        results = list(pool.map(try_park, range(num_threads)))
+
+    booked_slots = [slot_id for slot_id in results if slot_id is not None]
+    assert len(booked_slots) == 5
+    assert len(set(booked_slots)) == 5
+    assert lot.total_available_slots == 0
+
+
+def test_concurrent_duplicate_plate_parks_only_once() -> None:
+    slots = [Slot(id=f"S{i}", vehicle_type=VehicleType.COMPACT_CAR) for i in range(5)]
+    lot = ParkingLot(
+        name="Mall",
+        floors=[Floor(floor_name="G", floor_level=0, slots=slots)],
+    )
+
+    num_threads = 8
+    barrier = threading.Barrier(num_threads)
+    plates = [
+        "KA-01-DUP-1",
+        " ka-01-dup-1 ",
+        "KA-01-dup-1",
+        "ka-01-DUP-1",
+    ] * 2
+
+    def try_park(plate: str) -> str | None:
+        barrier.wait()
+        try:
+            ticket = lot.park_vehicle(
+                vehicle_type=VehicleType.COMPACT_CAR,
+                registration_number=plate,
+            )
+            return ticket.slot_id
+        except DuplicateVehicleError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=num_threads) as pool:
+        results = list(pool.map(try_park, plates))
+
+    booked_slots = [slot_id for slot_id in results if slot_id is not None]
+    assert len(booked_slots) == 1
+    assert lot.total_available_slots == 4
+
+
+def test_concurrent_exit_calculates_fee_only_once() -> None:
+    lot = ParkingLot(
+        name="Mall",
+        floors=[
+            Floor(
+                floor_name="G",
+                floor_level=0,
+                slots=[Slot(id="S1", vehicle_type=VehicleType.COMPACT_CAR)],
+            )
+        ],
+    )
+    lot.park_vehicle(
+        vehicle_type=VehicleType.COMPACT_CAR,
+        registration_number="KA-01-AB-1234",
+    )
+
+    num_threads = 6
+    barrier = threading.Barrier(num_threads)
+
+    def try_exit(_: int) -> int | None:
+        barrier.wait()
+        try:
+            ticket = lot.remove_from_parking("KA-01-AB-1234")
+            return ticket.fee_paise
+        except VehicleNotParkedError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=num_threads) as pool:
+        results = list(pool.map(try_exit, range(num_threads)))
+
+    fees = [fee for fee in results if fee is not None]
+    assert fees == [4_000]
+    assert lot.total_available_slots == 1
+
+
+def test_concurrent_add_floor_and_parking_stay_consistent() -> None:
+    lot = ParkingLot(
+        name="Expansion Mall",
+        floors=[
+            Floor(
+                floor_name="F0",
+                floor_level=0,
+                slots=[Slot(id="F0-S1", vehicle_type=VehicleType.TWO_WHEELER)],
+            )
+        ],
+    )
+
+    barrier = threading.Barrier(6)
+
+    def add_extra_floors() -> None:
+        barrier.wait()
+        for level in range(1, 5):
+            lot.add_floor(
+                Floor(
+                    floor_name=f"F{level}",
+                    floor_level=level,
+                    slots=[Slot(id=f"F{level}-S1", vehicle_type=VehicleType.TWO_WHEELER)],
+                )
+            )
+
+    def park_one(idx: int) -> bool:
+        barrier.wait()
+        try:
+            lot.park_vehicle(
+                vehicle_type=VehicleType.TWO_WHEELER,
+                registration_number=f"BK-01-{idx}",
+            )
+            return True
+        except ParkingFullError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        floor_future = pool.submit(add_extra_floors)
+        park_futures = [pool.submit(park_one, i) for i in range(5)]
+        floor_future.result()
+        parked_count = sum(1 for f in park_futures if f.result())
+
+    assert lot.total_capacity == 5
+    assert parked_count + lot.total_available_slots == lot.total_capacity

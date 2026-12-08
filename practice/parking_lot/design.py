@@ -4,7 +4,7 @@ from datetime import datetime
 from enum import StrEnum, auto
 from typing import Protocol
 from uuid import uuid4
-
+import threading
 
 # ---------------------------------------------------------------------------
 # 1. Domain Exceptions
@@ -242,9 +242,9 @@ class FeeCalculationStrategy(Protocol):
 
 
 DEFAULT_FLAT_RATES_PAISE: Mapping[VehicleType, int] = {
-    VehicleType.TWO_WHEELER: 3_000,   # Rs. 30.00
-    VehicleType.COMPACT_CAR: 4_000,   # Rs. 40.00
-    VehicleType.LARGE_CAR: 6_000,     # Rs. 60.00
+    VehicleType.TWO_WHEELER: 3_000,  # Rs. 30.00
+    VehicleType.COMPACT_CAR: 4_000,  # Rs. 40.00
+    VehicleType.LARGE_CAR: 6_000,  # Rs. 60.00
 }
 
 
@@ -259,9 +259,7 @@ class FlatFeeStrategy:
     def __post_init__(self) -> None:
         for v_type, rate in self.rates_paise.items():
             if rate < 0:
-                raise InvalidConfigurationError(
-                    f"Negative rate {rate} for {v_type}."
-                )
+                raise InvalidConfigurationError(f"Negative rate {rate} for {v_type}.")
 
     def calculate(self, ticket: ParkingTicket, exit_time: datetime) -> int:
         if exit_time < ticket.entry_time:
@@ -336,6 +334,7 @@ class ParkingLot:
         self._slots_by_id: dict[str, Slot] = {}
         self._floor_by_slot_id: dict[str, int] = {}
         self._active_tickets: dict[str, ParkingTicket] = {}
+        self._lock = threading.RLock()
 
         # Inject concrete defaults as INSTANCES (never classes) when omitted.
         self._slot_selection_strategy: SlotSelectionStrategy = (
@@ -352,37 +351,42 @@ class ParkingLot:
     @property
     def floors(self) -> Sequence[Floor]:
         # Returning a tuple protects internal _floors from external mutation.
-        return tuple(self._floors)
+        with self._lock:
+            return tuple(self._floors)
 
     @property
     def total_capacity(self) -> int:
-        return sum(f.total_capacity for f in self._floors)
+        with self._lock:
+            return sum(f.total_capacity for f in self._floors)
 
     @property
     def total_available_slots(self) -> int:
-        return sum(f.total_available_slots for f in self._floors)
+        with self._lock:
+            return sum(f.total_available_slots for f in self._floors)
 
     def is_vehicle_registered(self, registration_number: str) -> bool:
         normalized = _normalize_registration_number(registration_number)
-        return normalized in self._active_tickets
+        with self._lock:
+            return normalized in self._active_tickets
 
     def add_floor(self, floor: Floor) -> None:
-        if any(f.floor_level == floor.floor_level for f in self._floors):
-            raise InvalidConfigurationError(
-                f"Floor level {floor.floor_level} already exists."
-            )
-
-        for slot in floor.slots:
-            if slot.id in self._slots_by_id:
+        with self._lock:
+            if any(f.floor_level == floor.floor_level for f in self._floors):
                 raise InvalidConfigurationError(
-                    f"Slot id {slot.id!r} already exists in another floor."
+                    f"Floor level {floor.floor_level} already exists."
                 )
 
-        # Register floor and O(1) slot indexes only after all validations pass.
-        self._floors.append(floor)
-        for slot in floor.slots:
-            self._slots_by_id[slot.id] = slot
-            self._floor_by_slot_id[slot.id] = floor.floor_level
+            for slot in floor.slots:
+                if slot.id in self._slots_by_id:
+                    raise InvalidConfigurationError(
+                        f"Slot id {slot.id!r} already exists in another floor."
+                    )
+
+            # Register floor and O(1) slot indexes atomically under _lock.
+            self._floors.append(floor)
+            for slot in floor.slots:
+                self._slots_by_id[slot.id] = slot
+                self._floor_by_slot_id[slot.id] = floor.floor_level
 
     def park_vehicle(
         self,
@@ -396,27 +400,28 @@ class ParkingLot:
             vehicle_type=vehicle_type,
         )
 
-        if vehicle.registration_number in self._active_tickets:
-            raise DuplicateVehicleError(
-                f"Vehicle {vehicle.registration_number!r} is already parked."
-            )
+        with self._lock:
+            if vehicle.registration_number in self._active_tickets:
+                raise DuplicateVehicleError(
+                    f"Vehicle {vehicle.registration_number!r} is already parked."
+                )
 
-        strategy = slot_selection_strategy or self._slot_selection_strategy
-        slot = strategy.get_slot(self.floors, vehicle.vehicle_type)
-        if slot is None:
-            raise ParkingFullError(
-                f"No available slot for vehicle type {vehicle.vehicle_type}."
-            )
+            strategy = slot_selection_strategy or self._slot_selection_strategy
+            slot = strategy.get_slot(self.floors, vehicle.vehicle_type)
+            if slot is None:
+                raise ParkingFullError(
+                    f"No available slot for vehicle type {vehicle.vehicle_type}."
+                )
 
-        slot.book_slot()
-        ticket = ParkingTicket(
-            vehicle=vehicle,
-            floor_level=self._floor_by_slot_id[slot.id],
-            slot_id=slot.id,
-            entry_time=self._clock(),
-        )
-        self._active_tickets[vehicle.registration_number] = ticket
-        return ticket
+            slot.book_slot()
+            ticket = ParkingTicket(
+                vehicle=vehicle,
+                floor_level=self._floor_by_slot_id[slot.id],
+                slot_id=slot.id,
+                entry_time=self._clock(),
+            )
+            self._active_tickets[vehicle.registration_number] = ticket
+            return ticket
 
     def remove_from_parking(
         self,
@@ -424,18 +429,19 @@ class ParkingLot:
         fee_calculation_strategy: FeeCalculationStrategy | None = None,
     ) -> ParkingTicket:
         normalized = _normalize_registration_number(registration_number)
-        if normalized not in self._active_tickets:
-            raise VehicleNotParkedError(
-                f"Vehicle {normalized!r} is not currently parked."
-            )
+        with self._lock:
+            if normalized not in self._active_tickets:
+                raise VehicleNotParkedError(
+                    f"Vehicle {normalized!r} is not currently parked."
+                )
 
-        ticket = self._active_tickets[normalized]
-        exit_time = self._clock()
-        strategy = fee_calculation_strategy or self._fee_calculation_strategy
-        fee_paise = strategy.calculate(ticket=ticket, exit_time=exit_time)
+            ticket = self._active_tickets[normalized]
+            exit_time = self._clock()
+            strategy = fee_calculation_strategy or self._fee_calculation_strategy
+            fee_paise = strategy.calculate(ticket=ticket, exit_time=exit_time)
 
-        # Close ticket, release slot in O(1), and remove from active tickets.
-        ticket.close(exit_time=exit_time, fee_paise=fee_paise)
-        self._slots_by_id[ticket.slot_id].release_slot()
-        self._active_tickets.pop(normalized)
-        return ticket
+            # Close ticket, release slot in O(1), and remove from active tickets.
+            ticket.close(exit_time=exit_time, fee_paise=fee_paise)
+            self._slots_by_id[ticket.slot_id].release_slot()
+            self._active_tickets.pop(normalized)
+            return ticket
