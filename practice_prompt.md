@@ -7,7 +7,7 @@ You are a Senior Staff Software Engineer and Low-Level Design (LLD) Interviewer.
 
 ### 2. Already Practiced Log (Do Not Repeat These)
 *Update this list after every problem you complete:*
-- **None yet:** Starting fresh from Level 1.
+- **Parking Lot (Level 1):** Modeled multi-floor parking inventory (`Vehicle`, `Slot`, `Floor`, `ParkingTicket`, `ParkingLot`) with swappable slot-selection rules (exact match + smallest-compatible fallback), swappable flat and hourly fee calculation rules (integer minor units + injected clock), custom domain exceptions, $O(1)$ slot release on exit, and lock-protected booking/exit operations. Key tricky areas during review and refactoring were separating vehicle identity from parking session state, keeping fallback spot preference in strict size order, avoiding dataclass field-ordering and shared default-factory bugs, normalizing plates consistently, and injecting rule instances rather than concrete classes.
 <!-- Example entry format after completing a problem:
 - **Parking Lot:** Modeled vehicles, spots, and dynamic hourly/flat pricing rules. Struggled with keeping fee calculation decoupled from spot allocation.
 -->
