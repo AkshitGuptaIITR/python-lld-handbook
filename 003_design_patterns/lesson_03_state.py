@@ -53,5 +53,20 @@ class DraftState(OrderState):
     def name(self) -> str:
         return "DRAFT"
 
-    def add_item(self, order, amount_paise):
-        return super().add_item(order, amount_paise)
+    def add_item(self, order: Order, amount_paise: int) -> None:
+        if amount_paise <= 0:
+            raise ValueError("amount_paise must be positive")
+
+    def confirm(self, order, *, payment_ref):
+        payment_ref = payment_ref.strip()
+        if not payment_ref:
+            raise ValueError("payment_ref cannot be empty.")
+        
+        if order.total_paise <= 0:
+            raise ValueError("Cannot confirm an empty order")
+
+        order._transition_to(ConfirmedState(payment_ref=cleaned_payment_ref))
+
+class Order:
+    def __init__(self, *, order_id: str):
+        pass
